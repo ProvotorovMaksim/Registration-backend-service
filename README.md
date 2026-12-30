@@ -63,3 +63,12 @@ curl -i http://localhost:8007/login \
 TODO — описать свою роль, реализованные компоненты и принятые технические решения.
 
 [Технический обзор проекта](PROJECT_REVIEW.md)
+
+## Identity v4 • isolated target
+Use requirements-v4.txt and a new database. Set IDENTITY_DSN to an asyncpg DSN using a private socket. Run alembic upgrade head. Run accounts.backfill(connection) in report mode first. Review row IDs privately. Only after resolving collisions run backfill(connection, apply=True). Never infer verification. Reject incomplete backfill at registration. No migration of live data authorized.
+
+Run identity_api:app via uvicorn with --no-access-log --no-proxy-headers and verified TLS. SIGNING_FILE contains a private RSA key available only here. DELIVERY_KEY is a separate Fernet key. Publish a new public JWK via VERIFY_JWKS before switching SIGNING_KID. Keep previous public keys for cache TTL plus access TTL and clock skew. Distribute emergency REVOKED_KIDS to all resource servers and restart. Missing fresh keys must block sensitive requests.
+
+Hosted authorization uses /oauth/authorize and /login. Confidential clients use form grants at /oauth/token. Client secret hashes, expiration, revocation and individual audience and scope policies are provisioned in clients. Browser passwords stay at Identity. The v4 target excludes old direct POST /login. POST /register is a pending-only alias. Do not mount the historical main:app beside this target. No production admin until step-up. One-time grants, 8-hour sessions, 5-minute access, 2-minute machine and delegated tokens. Refresh reuse revokes the family. Unknown refresh result requires re-login.
+
+Test-only workers delivery.py (Mailpit, STARTTLS, synthetic addresses) and outbox_v4.py (identity.events.v1). SMTP ambiguity stays UNKNOWN. After investigation, request a fresh token. Never replay a possibly sent message blindly. No billing permission follows registration. No external delivery. See docs/openapi-v4.json and test_identity.py. Use only disposable identity_test with BILLING_TEST=yes. Restore a verified backup to roll back schema changes.
