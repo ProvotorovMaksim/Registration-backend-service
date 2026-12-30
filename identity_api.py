@@ -74,7 +74,8 @@ class Address(Data):
 
 class Register(Address):
     username: str
-    password: str = Field(min_length=12, max_length=256)
+    # Old clients may still send it. Never persist a pre-verification secret.
+    password: str | None = Field(default=None, max_length=256, deprecated=True, exclude=True)
 
 
 class Login(Data):
@@ -103,7 +104,6 @@ async def register(data: Register):
     except ValueError:
         raise HTTPException(422)
     await throttle(db(), ("register:" + e, 5))
-    pw = await kdf(ph.hash, data.password)
     async with db().acquire() as c, c.transaction():
         check(
             not await c.fetchval(
@@ -112,12 +112,11 @@ async def register(data: Register):
             503,
         )
         uid = await c.fetchval(
-            """insert into users(username,email,username_norm,email_norm,password,registered_at) values($1,$2,$3,$4,$5,now()) on conflict do nothing returning id""",
+            """insert into users(username,email,username_norm,email_norm,registered_at) values($1,$2,$3,$4,now()) on conflict do nothing returning id""",
             data.username,
             data.email.strip(),
             n,
             e,
-            pw,
         )
         if uid:
             await issue(c, uid, "verify")
@@ -125,9 +124,10 @@ async def register(data: Register):
 
 
 @app.post(base + "/email/verify")
-async def verify(data: Verify):
+async def verify(data: Reset):
+    pw = await kdf(ph.hash, data.new_password)
     async with db().acquire() as c:
-        await redeem(c, data.token, "verify")
+        await redeem(c, data.token, "verify", pw)
     return {"verified": True}
 
 
@@ -173,12 +173,11 @@ async def login(data: Login, response: Response):
         + "=$1",
         norm,
     )
-    if not u:
+    if not u or u["status"] == "PENDING_EMAIL":
         await kdf(ph.hash, data.password)
-    if not u or not await password_ok(u["password"], data.password):
         raise HTTPException(401, "BAD_CREDENTIALS")
-    if u["status"] == "PENDING_EMAIL":
-        raise HTTPException(403, "EMAIL_VERIFICATION_REQUIRED")
+    if not await password_ok(u["password"], data.password):
+        raise HTTPException(401, "BAD_CREDENTIALS")
     check(u["status"] == "ACTIVE" and u["email_verified_at"], 403)
     new = (
         await kdf(ph.hash, data.password)
@@ -473,16 +472,15 @@ async def confirm_page(purpose: str):
     check(purpose in ("verify", "reset"), 404)
     return HTMLResponse(
         """<!doctype html><meta charset=utf-8><title>Подтверждение</title>
- <form method=post><label hidden>Новый пароль <input type=password minlength=12 autocomplete=new-password></label>
+ <form method=post><label>Установите пароль <input type=password required minlength=12 maxlength=256 autocomplete=new-password></label>
  <button>Подтвердить</button></form><output></output>
  <script>
  const t=location.hash.slice(1), reset=location.pathname.endsWith('/reset');
  history.replaceState(null,'',location.pathname);
  const form=document.forms[0], msg=document.querySelector('output');
- form.querySelector('label').hidden=!reset;
  form.onsubmit=async e=>{e.preventDefault();
  const r=await fetch('/api/v2/identity/'+(reset?'password/reset':'email/verify'),
- {method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(reset?{token:t,new_password:form.elements[0].value}:{token:t})});
+ {method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({token:t,new_password:form.elements[0].value})});
  if(r.ok) form.remove();
  msg.textContent=r.ok?'Готово. Вернитесь в приложение для входа.':'Проверьте ссылку и срок действия.'}
  </script>""",

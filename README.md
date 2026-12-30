@@ -72,3 +72,15 @@ Run identity_api:app via uvicorn with --no-access-log --no-proxy-headers and ver
 Hosted authorization uses /oauth/authorize and /login. Confidential clients use form grants at /oauth/token. Client secret hashes, expiration, revocation and individual audience and scope policies are provisioned in clients. Browser passwords stay at Identity. The v4 target excludes old direct POST /login. POST /register is a pending-only alias. Do not mount the historical main:app beside this target. No production admin until step-up. One-time grants, 8-hour sessions, 5-minute access, 2-minute machine and delegated tokens. Refresh reuse revokes the family. Unknown refresh result requires re-login.
 
 Test-only workers delivery.py (Mailpit, STARTTLS, synthetic addresses) and outbox_v4.py (identity.events.v1). SMTP ambiguity stays UNKNOWN. After investigation, request a fresh token. Never replay a possibly sent message blindly. No billing permission follows registration. No external delivery. See docs/openapi-v4.json and test_identity.py. Use only disposable identity_test with BILLING_TEST=yes. Restore a verified backup to roll back schema changes.
+
+### Completing v4 registration
+
+Send username and email to POST /api/v2/identity/register or /register.
+For older clients the optional password field is accepted and discarded.
+Open the emailed /confirm/verify link on Identity and choose a new password
+(12–256 characters). POST /api/v2/identity/email/verify requires token and
+new_password together. Token-only clients must migrate before rollout.
+GET does not activate users. Use /api/v2/identity/email/resend for an existing
+pending registration. Verification replaces any older pending hash and revokes
+sessions in the same transaction. IDs and both login identifiers stay intact.
+Review previously activated accounts separately if exposure is suspected.

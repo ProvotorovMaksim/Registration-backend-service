@@ -97,7 +97,9 @@ async def issue(c, uid, purpose):
     )
 
 
-async def redeem(c, raw, purpose, new_hash=None):
+async def redeem(c, raw, purpose, new_hash):
+    if purpose not in ("verify", "reset") or not new_hash:
+        raise HTTPException(400)
     async with c.transaction():
         uid = await c.fetchval(
             "select uid from challenges where digest=$1 and purpose=$2",
@@ -112,8 +114,16 @@ async def redeem(c, raw, purpose, new_hash=None):
             digest(raw),
             purpose,
         )
-        if not ok:
+        if ok != uid:
             raise HTTPException(400)
+        # Replace even historical pending passwords. Consume the challenge,
+        # rotate credentials and emit the activation in one transaction.
+        await c.execute(
+            "update users set password=$1,auth_version=auth_version+1,updated_at=now() where id=$2",
+            new_hash,
+            uid,
+        )
+        await c.execute("update sessions set revoked=true where uid=$1", uid)
         if purpose == "verify":
             await c.execute(
                 "update users set status='ACTIVE',email_verified_at=now(),updated_at=now() where id=$1",
@@ -122,10 +132,3 @@ async def redeem(c, raw, purpose, new_hash=None):
             await c.execute(
                 "insert into identity_outbox(event_id,uid) values($1,$2)", uuid4(), uid
             )
-        else:
-            await c.execute(
-                "update users set password=$1,auth_version=auth_version+1,updated_at=now() where id=$2",
-                new_hash,
-                uid,
-            )
-            await c.execute("update sessions set revoked=true where uid=$1", uid)

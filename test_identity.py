@@ -46,9 +46,13 @@ async def test_history(pool):
             .decode()
         )
 
+    import secrets
+    from accounts import kdf, ph
+    fresh = await kdf(ph.hash, secrets.token_urlsafe())
+
     async def verify():
         async with pool.acquire() as c:
-            await redeem(c, raw, "verify")
+            await redeem(c, raw, "verify", fresh)
 
     results = await asyncio.gather(verify(), verify(), return_exceptions=True)
     assert (
@@ -128,7 +132,9 @@ async def test_http(pool, monkeypatch, tmp_path):
         assert all(r.status_code == 202 and r.json() == {"accepted": True} for r in rs)
         assert await pool.fetchval("select count(*) from users") == 1
 
-        async def login(label, pw=reg["password"]):
+        final = secrets.token_urlsafe()
+
+        async def login(label, pw=final):
             return (
                 await h.post(b + "/login", json=dict(login=label, password=pw))
             ).status_code
@@ -149,7 +155,7 @@ async def test_http(pool, monkeypatch, tmp_path):
         assert (await h.get(contact, headers=contact_headers)).status_code == 404
         assert await pool.fetchval("select count(*) from audit") == 0
         assert (await h.post("/oauth/token", data={**machine, "audience": "billing"})).status_code == 403
-        assert await login("example") == 403
+        assert await login("example", reg["password"]) == 401
         assert await login("example", "wrong") == 401
 
         async def raw():
@@ -164,7 +170,7 @@ async def test_http(pool, monkeypatch, tmp_path):
             )
 
         t = await raw()
-        assert (await h.post(b + "/email/verify", json={"token": t})).status_code == 200
+        assert (await h.post(b + "/email/verify", json={"token": t, "new_password": final})).status_code == 200
         assert (await h.get(contact, headers=contact_headers)).json() == {"email": reg["email"]}
         assert await pool.fetchval("select count(*) from audit where client='notification' and uid=1 and purpose='contact'") == 1
         other = api.keys().sign("service", "svc:other", "other", "identity", ["identity:contact:read"])
@@ -265,7 +271,7 @@ async def test_delivery(pool, monkeypatch):
             await h.post(
                 api.base + "/register",
                 json=dict(
-                    username="mailtest", email=address, password=secrets.token_urlsafe()
+                    username="mailtest", email=address
                 ),
             )
         ).status_code == 202
@@ -290,8 +296,53 @@ async def test_delivery(pool, monkeypatch):
             assert not await pool.fetchval("select email_verified_at from users")
             for expected in [200, 400]:
                 result = await h.post(
-                    api.base + "/email/verify", json={"token": match.group(1)}
+                    api.base + "/email/verify", json={"token": match.group(1), "new_password": secrets.token_urlsafe()}
                 )
                 assert result.status_code == expected
             assert await pool.fetchval("select count(*) from identity_outbox") == 1
             await inbox.delete("messages/" + mid)
+
+
+async def test_mailbox_owner_sets_credentials(pool, monkeypatch):
+    import httpx, secrets
+    from types import SimpleNamespace
+    import identity_api as api
+
+    origin = "https://identity.test"
+    monkeypatch.setattr(api.app.state, "db", pool, raising=False)
+    monkeypatch.setattr(api.app.state, "keys", SimpleNamespace(issuer=origin), raising=False)
+    b = api.base
+    initial, final = secrets.token_urlsafe(), secrets.token_urlsafe()
+    data = dict(username="Example", email="owner@example.org", password=initial)
+    async with httpx.AsyncClient(
+        base_url=origin, transport=httpx.ASGITransport(app=api.app)
+    ) as h:
+        assert (await h.post("/register", json=data)).status_code == 202
+        row = await pool.fetchrow("select id,password from users")
+        assert row["password"] is None
+        assert not await password_ok(row["password"], initial)
+        # Simulate an existing pending account from before this change.
+        await pool.execute("update users set password=$1", await api.kdf(api.ph.hash, initial))
+        token = Fernet(os.environ["DELIVERY_KEY"]).decrypt(
+            await pool.fetchval("select ciphertext from challenges")
+        ).decode()
+        url = b + "/email/verify"
+        assert (await h.post(b + "/email/resend", json={"email": data["email"]})).status_code == 202
+        assert (await h.post(url, json=dict(token=token, new_password=initial))).status_code == 400
+        token = Fernet(os.environ["DELIVERY_KEY"]).decrypt(
+            await pool.fetchval("select ciphertext from challenges")
+        ).decode()
+        for body in [dict(token=token), dict(token=token, new_password="short")]:
+            assert (await h.post(url, json=body)).status_code == 422
+        assert await pool.fetchval("select status from users") == "PENDING_EMAIL"
+        assert not await pool.fetchval("select count(*) from identity_outbox")
+        assert (await h.post(url, json=dict(token=token, new_password=final))).status_code == 200
+        assert (await h.post(url, json=dict(token=token, new_password=initial))).status_code == 400
+        assert await pool.fetchval("select uid from identity_outbox") == row["id"]
+        assert (await h.post(b + "/register", json=data)).status_code == 202
+        assert await pool.fetchval("select count(*) from users") == 1
+        assert await pool.fetchval("select count(*) from challenges where used_at is null") == 0
+        for label in ("example", "OWNER@example.org"):
+            for pw, status in [(initial, 401), (final, 200)]:
+                r = await h.post(b + "/login", json=dict(login=label, password=pw))
+                assert r.status_code == status

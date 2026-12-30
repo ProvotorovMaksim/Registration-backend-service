@@ -59,10 +59,17 @@
             "type": "string"
           },
           "password": {
-            "maxLength": 256,
-            "minLength": 12,
-            "title": "Password",
-            "type": "string"
+            "anyOf": [
+              {
+                "maxLength": 256,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "deprecated": true,
+            "title": "Password"
           },
           "username": {
             "maxLength": 512,
@@ -72,8 +79,7 @@
         },
         "required": [
           "email",
-          "username",
-          "password"
+          "username"
         ],
         "title": "Register",
         "type": "object"
@@ -138,21 +144,6 @@
           "type"
         ],
         "title": "ValidationError",
-        "type": "object"
-      },
-      "Verify": {
-        "additionalProperties": false,
-        "properties": {
-          "token": {
-            "maxLength": 512,
-            "title": "Token",
-            "type": "string"
-          }
-        },
-        "required": [
-          "token"
-        ],
-        "title": "Verify",
         "type": "object"
       }
     }
@@ -222,7 +213,7 @@
           "content": {
             "application/json": {
               "schema": {
-                "$ref": "#/components/schemas/Verify"
+                "$ref": "#/components/schemas/Reset"
               }
             }
           },
