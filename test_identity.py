@@ -133,6 +133,22 @@ async def test_http(pool, monkeypatch, tmp_path):
                 await h.post(b + "/login", json=dict(login=label, password=pw))
             ).status_code
 
+        notification_secret = secrets.token_urlsafe(40)
+        await pool.execute(
+            "insert into clients values('notification',$1,now()+interval '1 hour',false,$2)",
+            api.digest(notification_secret),
+            json.dumps({"machine": {"identity": ["identity:contact:read"]}}),
+        )
+        machine = dict(client_id="notification", client_secret=notification_secret,
+                       grant_type="client_credentials", audience="identity",
+                       scope="identity:contact:read")
+        grant_response = await h.post("/oauth/token", data=machine)
+        assert grant_response.status_code == 200
+        contact_headers = {"Authorization": "Bearer " + grant_response.json()["access_token"]}
+        contact = b + "/users/1/contact"
+        assert (await h.get(contact, headers=contact_headers)).status_code == 404
+        assert await pool.fetchval("select count(*) from audit") == 0
+        assert (await h.post("/oauth/token", data={**machine, "audience": "billing"})).status_code == 403
         assert await login("example") == 403
         assert await login("example", "wrong") == 401
 
@@ -149,6 +165,11 @@ async def test_http(pool, monkeypatch, tmp_path):
 
         t = await raw()
         assert (await h.post(b + "/email/verify", json={"token": t})).status_code == 200
+        assert (await h.get(contact, headers=contact_headers)).json() == {"email": reg["email"]}
+        assert await pool.fetchval("select count(*) from audit where client='notification' and uid=1 and purpose='contact'") == 1
+        other = api.keys().sign("service", "svc:other", "other", "identity", ["identity:contact:read"])
+        assert (await h.get(contact, headers={"Authorization": "Bearer " + other["access_token"]})).status_code == 403
+        assert await pool.fetchval("select count(*) from audit") == 1
         assert await login("ALPHA@example.org") == 200 and await login("example") == 200
         v = secrets.token_urlsafe(40)
         q = dict(
