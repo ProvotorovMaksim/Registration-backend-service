@@ -1,5 +1,7 @@
 import os, time, json, re, jwt
 from uuid import uuid4
+from urllib.parse import urlsplit
+from cryptography.hazmat.primitives.asymmetric.rsa import RSAPrivateKey
 from cryptography.hazmat.primitives.serialization import load_pem_private_key
 from fastapi import HTTPException
 from pathlib import Path
@@ -13,13 +15,17 @@ def check(ok, status=400):
 class Signing:
     def __init__(self):
         self.issuer = os.environ["IDENTITY_ISSUER"]
-        check(self.issuer.startswith("https://"))
+        u = urlsplit(self.issuer)
+        check(u.scheme == "https" and u.hostname and not (
+            u.username or u.password or u.path or u.query or u.fragment
+        ))
+        check(not os.getenv("JWT_SECRET_KEY") and os.getenv("ALGORITHM", "RS256") == "RS256")
         self.kid = os.environ["SIGNING_KID"]
         self.key = load_pem_private_key(
             Path(os.environ["SIGNING_FILE"]).read_bytes(), None
         )
         check(
-            self.key.key_size >= 2048 and re.fullmatch("[a-zA-Z0-9_-]{1,64}", self.kid)
+            isinstance(self.key, RSAPrivateKey) and self.key.key_size >= 2048 and re.fullmatch("[a-zA-Z0-9_-]{1,64}", self.kid)
         )
         self.keys = {self.kid: self.key.public_key()}
         for k, v in json.loads(os.getenv("VERIFY_JWKS", "{}")).items():
@@ -27,6 +33,8 @@ class Signing:
                 k not in self.keys and set(v) == {"kty", "n", "e"} and v["kty"] == "RSA"
             )
             self.keys[k] = jwt.algorithms.RSAAlgorithm.from_jwk(v)
+            check(self.keys[k].key_size >= 2048 and re.fullmatch("[a-zA-Z0-9_-]{1,64}", k))
+        check(len(self.keys) <= 8)
         self.denied = set(os.getenv("REVOKED_KIDS", "").split())
         check(self.kid not in self.denied)
 
@@ -53,6 +61,8 @@ class Signing:
     def sign(self, kind, sub, client, aud, scope, ttl=300, **extra):
         now = int(time.time())
         check(0 < ttl <= 300)
+        check(isinstance(aud, str) and aud.strip() and isinstance(scope, (set, list))
+              and scope and all(isinstance(s, str) and re.fullmatch("[a-z:-]+", s) for s in scope), 403)
         claims = dict(
             iss=self.issuer,
             aud=aud,
@@ -77,13 +87,13 @@ class Signing:
             scope=claims["scope"],
         )
 
-    def read(self, t, aud, kind, scope=None):
+    def read(self, t, aud, kind, scope):
         try:
             check(len(t) <= 8192, 401)
             h = jwt.get_unverified_header(t)
             check(
                 set(h) == {"kid", "alg", "typ"}
-                and h["typ"] == "at+jwt"
+                and h["alg"] == "RS256" and h["typ"] == "at+jwt"
                 and h["kid"] not in self.denied,
                 401,
             )
@@ -103,7 +113,10 @@ class Signing:
                 and (kind != "user" or re.fullmatch("[1-9][0-9]{0,9}", a["sub"])),
                 403,
             )
-            check(not scope or scope in a["scope"].split(), 403)
+            required = {scope} if isinstance(scope, str) else set(scope)
+            check(required and isinstance(a["scope"], str) and
+                  re.fullmatch("[a-z:-]+( [a-z:-]+)*", a["scope"]) and
+                  required <= set(a["scope"].split()), 403)
             return a
         except (jwt.PyJWTError, ValueError, TypeError, KeyError):
             raise HTTPException(401) from None

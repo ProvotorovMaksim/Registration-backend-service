@@ -392,7 +392,7 @@ async def token(request: Request):
                 },
                 403,
             )
-            a = keys().read(f.get("subject_token", ""), "e-commerce", "user")
+            a = keys().read(f.get("subject_token", ""), "e-commerce", "user", scope)
             check(
                 a["client_id"] == client
                 and scope
