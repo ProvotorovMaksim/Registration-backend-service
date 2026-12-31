@@ -28,7 +28,10 @@ class Signing:
             isinstance(self.key, RSAPrivateKey) and self.key.key_size >= 2048 and re.fullmatch("[a-zA-Z0-9_-]{1,64}", self.kid)
         )
         self.keys = {self.kid: self.key.public_key()}
-        for k, v in json.loads(os.getenv("VERIFY_JWKS", "{}")).items():
+        # Compose may provide an empty variable when no rollover keys exist.
+        # Treat that as an empty key set instead of attempting json.loads("").
+        verify_jwks = os.getenv("VERIFY_JWKS") or "{}"
+        for k, v in json.loads(verify_jwks).items():
             check(
                 k not in self.keys and set(v) == {"kty", "n", "e"} and v["kty"] == "RSA"
             )
