@@ -45,6 +45,20 @@ def test_only_scoped_access(monkeypatch, tmp_path):
         keys.read(valid, "identity", "user", set())
     with pytest.raises(HTTPException):
         keys.sign("user", 5, "shop", "identity", [])
+    with pytest.raises(HTTPException):
+        keys.sign("admin", 5, "operations", "billing", ["billing:refunds:create"])
+    admin = keys.sign_admin(
+        5,
+        "00000000-0000-0000-0000-000000000005",
+        "admin-jti-test",
+        "refunds:create",
+        "ticket-test-1",
+    )["access_token"]
+    claims_admin = jwt.decode(admin, options={"verify_signature": False})
+    assert claims_admin["token_kind"] == "admin"
+    assert claims_admin["amr"] == ["mfa"]
+    assert claims_admin["acr"] == "urn:platform:step-up"
+    assert claims_admin["admin_grant_id"] == "00000000-0000-0000-0000-000000000005"
     monkeypatch.setenv("ALGORITHM", "HS256")
     with pytest.raises(HTTPException):
         Signing()

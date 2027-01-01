@@ -61,7 +61,7 @@ class Signing:
             ]
         }
 
-    def sign(self, kind, sub, client, aud, scope, ttl=300, **extra):
+    def _sign(self, kind, sub, client, aud, scope, ttl=300, **extra):
         now = int(time.time())
         check(0 < ttl <= 300)
         check(isinstance(aud, str) and aud.strip() and isinstance(scope, (set, list))
@@ -75,9 +75,9 @@ class Signing:
             scope=" ".join(sorted(scope)),
             exp=now + ttl,
             iat=now,
-            jti=str(uuid4()),
             **extra,
         )
+        claims.setdefault("jti", str(uuid4()))
         return dict(
             access_token=jwt.encode(
                 claims,
@@ -88,6 +88,36 @@ class Signing:
             expires_in=ttl,
             token_type="Bearer",
             scope=claims["scope"],
+        )
+
+    def sign(self, kind, sub, client, aud, scope, ttl=300, **extra):
+        # Admin tokens can only be minted by the explicit owner-approved
+        # step-up procedure below, never by a generic client-credentials path.
+        check(kind != "admin", 403)
+        return self._sign(kind, sub, client, aud, scope, ttl, **extra)
+
+    def sign_admin(self, operator_id, grant_id, token_jti, capability, approval_ref,
+                   ttl=300, products=(1,)):
+        """Mint a bounded step-up token for an already-approved Billing grant.
+
+        This is an owner-workflow helper, not an HTTP endpoint. Billing remains
+        responsible for atomically consuming/revoking the corresponding grant.
+        """
+        check(
+            isinstance(operator_id, int) and operator_id > 0
+            and isinstance(token_jti, str) and token_jti
+            and isinstance(approval_ref, str) and approval_ref
+            and capability in {"refunds:create", "refunds:reconcile", "tariffs:write"}
+            and isinstance(products, (set, list, tuple)) and products,
+            403,
+        )
+        check(re.fullmatch(r"[0-9a-fA-F-]{36}", str(grant_id)), 403)
+        check(re.fullmatch(r"[A-Za-z0-9_.:-]{1,128}", token_jti), 403)
+        return self._sign(
+            "admin", operator_id, "operations", "billing", {"billing:" + capability},
+            ttl, products=list(products), amr=["mfa"], acr="urn:platform:step-up",
+            admin_grant_id=str(grant_id), admin_approval_ref=approval_ref,
+            jti=token_jti,
         )
 
     def read(self, t, aud, kind, scope):
