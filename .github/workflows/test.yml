@@ -23,12 +23,6 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends postgresql postgresql-client
           sudo service postgresql start
-          sudo -u postgres psql --command="DO \$\$ BEGIN CREATE ROLE identity_ci LOGIN PASSWORD 'identity-ci'; EXCEPTION WHEN duplicate_object THEN NULL; END \$\$;"
-          sudo -u postgres createdb --owner=identity_ci identity_test || true
-      - run: alembic upgrade head
-        env:
-          IDENTITY_DSN: postgresql://identity_ci:identity-ci@127.0.0.1:5432/identity_test
-      - run: python -m pytest -q -p no:cacheprovider tests.py test_identity.py
-        env:
-          IDENTITY_DSN: postgresql://identity_ci:identity-ci@127.0.0.1:5432/identity_test
-          BILLING_TEST: 'yes'
+          sudo -u postgres createdb identity_test || true
+      - run: sudo -u postgres env PATH="$PATH" BILLING_TEST=yes IDENTITY_DSN='postgresql://postgres@/identity_test?host=/var/run/postgresql' python -m alembic upgrade head
+      - run: sudo -u postgres env PATH="$PATH" BILLING_TEST=yes IDENTITY_DSN='postgresql://postgres@/identity_test?host=/var/run/postgresql' python -m pytest -q -p no:cacheprovider tests.py test_identity.py
