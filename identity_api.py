@@ -91,6 +91,20 @@ class Reset(Verify):
     new_password: str = Field(min_length=12, max_length=256)
 
 
+class AdminGrant(BaseModel):
+    operator_id: int = Field(gt=0)
+    capability: str
+    operation: str = Field(min_length=1, max_length=128)
+    resource: str = Field(default="", max_length=256)
+    params_sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
+    approval_ref: str = Field(min_length=1, max_length=256)
+    expires_in: int = Field(default=120, ge=1, le=300)
+
+
+class AdminUserStatus(BaseModel):
+    status: str = Field(pattern=r"^(ACTIVE|DISABLED)$")
+
+
 @app.get("/.well-known/jwks.json")
 async def jwks():
     return keys().public()
@@ -216,6 +230,87 @@ async def login(data: Login, response: Response):
 def bearer(header):
     check(header.startswith("Bearer "), 401)
     return header[7:]
+
+
+def admin_actor(header: str, scope: str):
+    """Only a separately provisioned Control Center service token may administer.
+
+    A normal user, e-commerce token or legacy HS256 token can never reach these
+    endpoints.  The client policy and the RS256/JWKS verifier remain the source
+    of authorization; this helper only narrows the already verified claim set.
+    """
+    a = keys().read(bearer(header), "identity-admin", "service", scope)
+    check(a.get("client_id") == "control-center", 403)
+    return a
+
+
+ADMIN_CAPABILITIES = {"refunds:create", "refunds:reconcile", "tariffs:write", "users:write"}
+
+
+@app.post(base + "/admin/grants")
+async def admin_grant(data: AdminGrant, authorization: str = Header(default="")):
+    actor = admin_actor(authorization, "identity:admin:grant")
+    check(data.capability in ADMIN_CAPABILITIES and data.capability != "users:write", 422)
+    gid = uuid4(); token_jti = str(uuid4()); expires = int(data.expires_in)
+    async with db().acquire() as c, c.transaction():
+        check(await c.fetchval("select exists(select 1 from users where id=$1 and status='ACTIVE')", data.operator_id), 404)
+        await c.execute(
+            """insert into admin_grants(grant_id,operator_id,token_jti,capability,operation,resource,params_sha256,approval_ref,expires_at)
+               values($1,$2,$3,$4,$5,$6,$7,$8,now()+($9::int * interval '1 second'))""",
+            gid, data.operator_id, token_jti, data.capability, data.operation,
+            data.resource, data.params_sha256, data.approval_ref, expires,
+        )
+        await c.execute(
+            "insert into admin_audit(actor,action,grant_id,subject_id,outcome,details) values($1,'grant.issue',$2,$3,'ALLOWED',$4)",
+            actor["sub"], gid, data.operator_id, json.dumps({"capability": data.capability, "operation": data.operation}),
+        )
+    token = keys()._sign("admin", data.operator_id, "operations", "billing",
+                         {"billing:" + data.capability}, expires,
+                         products=[], amr=["mfa"], acr="urn:platform:step-up",
+                         admin_grant_id=str(gid), admin_approval_ref=data.approval_ref,
+                         admin_operation=data.operation, admin_resource=data.resource,
+                         admin_params_sha256=data.params_sha256, jti=token_jti)
+    return {**token, "grant_id": str(gid)}
+
+
+@app.post(base + "/admin/grants/{grant_id}/revoke")
+async def admin_revoke(grant_id: UUID, authorization: str = Header(default="")):
+    actor = admin_actor(authorization, "identity:admin:revoke")
+    async with db().acquire() as c, c.transaction():
+        row = await c.fetchrow("update admin_grants set revoked_at=coalesce(revoked_at,now()) where grant_id=$1 returning operator_id", grant_id)
+        check(row, 404)
+        await c.execute("insert into admin_audit(actor,action,grant_id,subject_id,outcome) values($1,'grant.revoke',$2,$3,'ALLOWED')", actor["sub"], grant_id, row["operator_id"])
+    return {"revoked": str(grant_id)}
+
+
+@app.get(base + "/admin/users")
+async def admin_users(q: str = "", authorization: str = Header(default="")):
+    admin_actor(authorization, "identity:admin:read")
+    needle = q.strip().lower()
+    rows = await db().fetch(
+        "select id,username,email,status,registered_at,email_verified_at from users where ($1='' or username_norm like $2 or email_norm like $2) order by id limit 100",
+        needle, "%" + needle + "%",
+    )
+    return {"items": [dict(r) for r in rows]}
+
+
+@app.post(base + "/admin/users/{uid}/status")
+async def admin_user_status(uid: int, data: AdminUserStatus, authorization: str = Header(default="")):
+    actor = admin_actor(authorization, "identity:admin:users:write")
+    async with db().acquire() as c, c.transaction():
+        row = await c.fetchrow("update users set status=$1,updated_at=now() where id=$2 returning id,status", data.status, uid)
+        check(row, 404)
+        if data.status == "DISABLED":
+            await c.execute("update sessions set revoked=true where uid=$1", uid)
+        await c.execute("insert into admin_audit(actor,action,subject_id,outcome,details) values($1,'user.status',$2,'ALLOWED',$3)", actor["sub"], uid, json.dumps({"status": data.status}))
+    return dict(row)
+
+
+@app.get(base + "/admin/audit")
+async def admin_audit(authorization: str = Header(default="")):
+    admin_actor(authorization, "identity:admin:read")
+    rows = await db().fetch("select id,actor,action,grant_id,subject_id,outcome,details,created_at from admin_audit order by id desc limit 100")
+    return {"items": [dict(r) for r in rows]}
 
 
 @app.get(base + "/me")
@@ -455,6 +550,11 @@ async def token(request: Request):
             policy["user"],
             sid=str(sid),
             products=policy.get("products", []),
+            # Control Center role assignment is part of the Auth client
+            # policy, never a browser-supplied claim.  Ordinary clients have
+            # no roles and remain unchanged; the dedicated control-center
+            # client may carry one or more owner-approved roles.
+            roles=policy.get("roles", []),
         )
         if policy.get("refresh"):
             raw = secrets.token_urlsafe(32)
