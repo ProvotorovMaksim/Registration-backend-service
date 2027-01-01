@@ -22,7 +22,9 @@ def upgrade():
         created_at timestamptz not null default now(),
         check (length(approval_ref) between 1 and 256),
         check (params_sha256 ~ '^[0-9a-f]{64}$')
-    );
+    )
+    """)
+    op.execute("""
     create table admin_audit(
         id bigserial primary key,
         actor text not null,
@@ -32,9 +34,9 @@ def upgrade():
         outcome text not null,
         details jsonb not null default '{}'::jsonb,
         created_at timestamptz not null default now()
-    );
-    create index admin_audit_created_at on admin_audit(created_at desc);
+    )
     """)
+    op.create_index("admin_audit_created_at", "admin_audit", ["created_at"], unique=False)
 
 
 def downgrade():

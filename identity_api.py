@@ -277,7 +277,7 @@ async def admin_grant(data: AdminGrant, authorization: str = Header(default=""))
 async def admin_revoke(grant_id: UUID, authorization: str = Header(default="")):
     actor = admin_actor(authorization, "identity:admin:revoke")
     async with db().acquire() as c, c.transaction():
-        row = await c.fetchrow("update admin_grants set revoked_at=coalesce(revoked_at,now()) where grant_id=$1 returning operator_id", grant_id)
+        row = await c.fetchrow("update admin_grants set revoked_at=now() where grant_id=$1 and revoked_at is null returning operator_id", grant_id)
         check(row, 404)
         await c.execute("insert into admin_audit(actor,action,grant_id,subject_id,outcome) values($1,'grant.revoke',$2,$3,'ALLOWED')", actor["sub"], grant_id, row["operator_id"])
     return {"revoked": str(grant_id)}
