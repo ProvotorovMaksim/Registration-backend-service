@@ -107,6 +107,7 @@ async def test_http(pool, monkeypatch, tmp_path):
         exchange=[scope],
         products=[1],
         refresh=True,
+        roles=["Owner"],
         machine={"billing": ["billing:entitlements:read"]},
     )
     await pool.execute(
@@ -224,6 +225,7 @@ async def test_http(pool, monkeypatch, tmp_path):
             issuer=origin,
         )
         assert claims["sub"] == "1" and claims["act"] == {"sub": "svc:e-commerce"}
+        assert "roles" not in claims
         m = dict(
             grant_type="client_credentials",
             audience="billing",

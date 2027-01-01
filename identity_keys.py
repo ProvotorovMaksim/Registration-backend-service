@@ -96,29 +96,15 @@ class Signing:
         check(kind != "admin", 403)
         return self._sign(kind, sub, client, aud, scope, ttl, **extra)
 
-    def sign_admin(self, operator_id, grant_id, token_jti, capability, approval_ref,
-                   ttl=300, products=(1,)):
-        """Mint a bounded step-up token for an already-approved Billing grant.
+    def sign_admin(self, *args, **kwargs):
+        """Refuse synthetic administrative tokens.
 
-        This is an owner-workflow helper, not an HTTP endpoint. Billing remains
-        responsible for atomically consuming/revoking the corresponding grant.
+        Administrative step-up must be minted only after a real operator
+        confirmation integrated with the deployment's MFA provider.  Keeping
+        this helper as an explicit refusal prevents old internal callers from
+        manufacturing ``amr=mfa``/``acr=step-up`` claims.
         """
-        check(
-            isinstance(operator_id, int) and operator_id > 0
-            and isinstance(token_jti, str) and token_jti
-            and isinstance(approval_ref, str) and approval_ref
-            and capability in {"refunds:create", "refunds:reconcile", "tariffs:write"}
-            and isinstance(products, (set, list, tuple)) and products,
-            403,
-        )
-        check(re.fullmatch(r"[0-9a-fA-F-]{36}", str(grant_id)), 403)
-        check(re.fullmatch(r"[A-Za-z0-9_.:-]{1,128}", token_jti), 403)
-        return self._sign(
-            "admin", operator_id, "operations", "billing", {"billing:" + capability},
-            ttl, products=list(products), amr=["mfa"], acr="urn:platform:step-up",
-            admin_grant_id=str(grant_id), admin_approval_ref=approval_ref,
-            jti=token_jti,
-        )
+        raise HTTPException(403, "operator confirmation required")
 
     def read(self, t, aud, kind, scope):
         try:

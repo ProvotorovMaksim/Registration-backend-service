@@ -105,6 +105,10 @@ class AdminUserStatus(BaseModel):
     status: str = Field(pattern=r"^(ACTIVE|DISABLED)$")
 
 
+class AdminRole(BaseModel):
+    role: str = Field(pattern=r"^(Owner|Finance|Support|Viewer)$")
+
+
 @app.get("/.well-known/jwks.json")
 async def jwks():
     return keys().public()
@@ -251,26 +255,15 @@ ADMIN_CAPABILITIES = {"refunds:create", "refunds:reconcile", "tariffs:write", "u
 async def admin_grant(data: AdminGrant, authorization: str = Header(default="")):
     actor = admin_actor(authorization, "identity:admin:grant")
     check(data.capability in ADMIN_CAPABILITIES and data.capability != "users:write", 422)
-    gid = uuid4(); token_jti = str(uuid4()); expires = int(data.expires_in)
+    # A service bearer is an authorization request, not an operator
+    # confirmation.  Until a real MFA/step-up provider supplies a signed,
+    # auditable confirmation, fail closed and never mint fake MFA claims.
     async with db().acquire() as c, c.transaction():
-        check(await c.fetchval("select exists(select 1 from users where id=$1 and status='ACTIVE')", data.operator_id), 404)
         await c.execute(
-            """insert into admin_grants(grant_id,operator_id,token_jti,capability,operation,resource,params_sha256,approval_ref,expires_at)
-               values($1,$2,$3,$4,$5,$6,$7,$8,now()+($9::int * interval '1 second'))""",
-            gid, data.operator_id, token_jti, data.capability, data.operation,
-            data.resource, data.params_sha256, data.approval_ref, expires,
+            "insert into admin_audit(actor,action,outcome,details) values($1,'grant.issue','DENIED',$2)",
+            actor["sub"], json.dumps({"reason": "operator_confirmation_required", "capability": data.capability}),
         )
-        await c.execute(
-            "insert into admin_audit(actor,action,grant_id,subject_id,outcome,details) values($1,'grant.issue',$2,$3,'ALLOWED',$4)",
-            actor["sub"], gid, data.operator_id, json.dumps({"capability": data.capability, "operation": data.operation}),
-        )
-    token = keys()._sign("admin", data.operator_id, "operations", "billing",
-                         {"billing:" + data.capability}, expires,
-                         products=[], amr=["mfa"], acr="urn:platform:step-up",
-                         admin_grant_id=str(gid), admin_approval_ref=data.approval_ref,
-                         admin_operation=data.operation, admin_resource=data.resource,
-                         admin_params_sha256=data.params_sha256, jti=token_jti)
-    return {**token, "grant_id": str(gid)}
+    raise HTTPException(403, "operator confirmation required")
 
 
 @app.post(base + "/admin/grants/{grant_id}/revoke")
@@ -304,6 +297,44 @@ async def admin_user_status(uid: int, data: AdminUserStatus, authorization: str 
             await c.execute("update sessions set revoked=true where uid=$1", uid)
         await c.execute("insert into admin_audit(actor,action,subject_id,outcome,details) values($1,'user.status',$2,'ALLOWED',$3)", actor["sub"], uid, json.dumps({"status": data.status}))
     return dict(row)
+
+
+@app.post(base + "/admin/users/{uid}/roles")
+async def admin_role_assign(uid: int, data: AdminRole, authorization: str = Header(default="")):
+    actor = admin_actor(authorization, "identity:admin:roles")
+    async with db().acquire() as c, c.transaction():
+        check(await c.fetchval("select exists(select 1 from users where id=$1 and status='ACTIVE')", uid), 404)
+        await c.execute(
+            """insert into identity_user_roles(uid,role,assigned_by,revoked_at)
+               values($1,$2,$3,null)
+               on conflict(uid,role) do update set assigned_by=excluded.assigned_by,
+                 assigned_at=now(),revoked_at=null""",
+            uid, data.role, int(actor["sub"]),
+        )
+        await c.execute(
+            "insert into admin_audit(actor,action,subject_id,outcome,details) values($1,'role.assign',$2,'ALLOWED',$3)",
+            actor["sub"], uid, json.dumps({"role": data.role}),
+        )
+    return {"uid": uid, "role": data.role, "revoked": False}
+
+
+@app.delete(base + "/admin/users/{uid}/roles/{role}")
+async def admin_role_revoke(uid: int, role: str, authorization: str = Header(default="")):
+    actor = admin_actor(authorization, "identity:admin:roles")
+    check(role in {"Owner", "Finance", "Support", "Viewer"}, 422)
+    async with db().acquire() as c, c.transaction():
+        row = await c.fetchrow(
+            "update identity_user_roles set revoked_at=coalesce(revoked_at,now()) where uid=$1 and role=$2 returning uid",
+            uid, role,
+        )
+        check(row, 404)
+        # Existing administrative sessions must not retain a revoked role.
+        await c.execute("update sessions set revoked=true where uid=$1", uid)
+        await c.execute(
+            "insert into admin_audit(actor,action,subject_id,outcome,details) values($1,'role.revoke',$2,'ALLOWED',$3)",
+            actor["sub"], uid, json.dumps({"role": role}),
+        )
+    return {"uid": uid, "role": role, "revoked": True}
 
 
 @app.get(base + "/admin/audit")
@@ -550,11 +581,18 @@ async def token(request: Request):
             policy["user"],
             sid=str(sid),
             products=policy.get("products", []),
-            # Control Center role assignment is part of the Auth client
-            # policy, never a browser-supplied claim.  Ordinary clients have
-            # no roles and remain unchanged; the dedicated control-center
-            # client may carry one or more owner-approved roles.
-            roles=policy.get("roles", []),
+            # OAuth client policy can only constrain roles.  Effective roles
+            # are durable assignments bound to this immutable user id.
+            roles=sorted(
+                {
+                    r["role"]
+                    for r in await c.fetch(
+                        "select role from identity_user_roles where uid=$1 and revoked_at is null",
+                        row["uid"],
+                    )
+                }
+                & set(policy.get("roles", []))
+            ),
         )
         if policy.get("refresh"):
             raw = secrets.token_urlsafe(32)
