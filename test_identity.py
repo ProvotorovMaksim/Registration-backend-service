@@ -398,6 +398,46 @@ async def test_step_up_challenge_is_bound_to_session_on_postgres(pool, monkeypat
 
 
 @pytest.mark.asyncio
+async def test_step_up_rejects_revoked_session_and_role(pool, monkeypatch):
+    import identity_api as api
+    import secrets
+    from uuid import uuid4
+
+    monkeypatch.setenv("WEBAUTHN_ORIGIN", "https://identity.test")
+    uid = await pool.fetchval(
+        """insert into users(username,email,username_norm,email_norm,registered_at,email_verified_at,status)
+           values('owner','owner@example.org','owner','owner@example.org',now(),now(),'ACTIVE') returning id"""
+    )
+    sid, cookie = uuid4(), secrets.token_urlsafe(32)
+    await pool.execute(
+        "insert into sessions(sid,uid,client,cookie_hash,expires,revoked) values($1,$2,'control-center',$3,now()+interval '1 hour',false)",
+        sid, uid, api.digest(cookie),
+    )
+    await pool.execute(
+        "insert into identity_user_roles(uid,role) values($1,'Owner')", uid
+    )
+    await pool.execute(
+        "insert into identity_webauthn_credentials(credential_id,uid,credential_public_key,sign_count,rp_id) values($1,$2,$3,0,'identity.test')",
+        secrets.token_bytes(32), uid, b"synthetic-public-key",
+    )
+    api.app.state.db = pool
+    request = Request({"type": "http", "headers": [(b"cookie", f"__Host-identity={cookie}".encode())]})
+    data = api.WebAuthnRequest(operation="refund.create", resource="payment-2", params_sha256="b" * 64)
+    assert (await api.step_up_options(data, request))["challenge_id"]
+
+    await pool.execute("update sessions set revoked=true where sid=$1", sid)
+    with pytest.raises(HTTPException) as revoked_session:
+        await api.step_up_options(data, request)
+    assert revoked_session.value.status_code == 401
+
+    await pool.execute("update sessions set revoked=false where sid=$1", sid)
+    await pool.execute("update identity_user_roles set revoked_at=now() where uid=$1", uid)
+    with pytest.raises(HTTPException) as revoked_role:
+        await api.step_up_options(data, request)
+    assert revoked_role.value.status_code == 401
+
+
+@pytest.mark.asyncio
 async def test_bootstrap_is_one_ceremony_and_atomic_under_replay(pool, monkeypatch):
     import identity_api as api
     import webauthn
