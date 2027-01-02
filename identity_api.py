@@ -382,9 +382,12 @@ async def webauthn_bootstrap_options(request: Request):
         boot = await c.fetchrow(
             """insert into identity_webauthn_bootstrap(bootstrap_id,uid,token_hash,expires_at)
                values($1,$2,$3,now()+interval '10 minutes')
-               on conflict(token_hash) do update set token_hash=excluded.token_hash
+               on conflict(token_hash) do nothing
                returning bootstrap_id,used_at,expires_at""", uuid4(), uid, token_hash)
-        check(boot and boot["used_at"] is None and boot["expires_at"] > datetime.now(timezone.utc), 403)
+        # A bootstrap token gets exactly one ceremony.  A second options call
+        # must not mint another challenge from the same pre-authorized token.
+        check(boot, 409)
+        check(boot["used_at"] is None and boot["expires_at"] > datetime.now(timezone.utc), 403)
         challenge, cid = secrets.token_bytes(32), uuid4()
         options = generate_registration_options(
             rp_id=rp_id, rp_name="Personal AI Cloud Control Center",
@@ -434,10 +437,13 @@ async def webauthn_register_verify(data: WebAuthnCredential, request: Request):
     from webauthn import verify_registration_response
     async with db().acquire() as c, c.transaction():
         row = await c.fetchrow(
-            """select * from identity_webauthn_challenges
+            """select ch.* from identity_webauthn_challenges ch
                where challenge_id=$1 and uid=$2 and purpose='registration'
                  and ((session_id=$3 and bootstrap_id is null) or
                       (session_id is null and bootstrap_id in (select bootstrap_id from identity_webauthn_bootstrap where token_hash=$4)))
+                 and (bootstrap_id is null or exists(
+                      select 1 from identity_webauthn_bootstrap b
+                       where b.bootstrap_id=ch.bootstrap_id and b.used_at is null and b.expires_at>now()))
                  for update""",
         data.challenge_id, user["id"], session_id, bootstrap_hash,
         )
@@ -453,9 +459,17 @@ async def webauthn_register_verify(data: WebAuthnCredential, request: Request):
             )
         except Exception:
             raise HTTPException(400, "WebAuthn verification failed") from None
-        await c.execute("update identity_webauthn_challenges set used_at=now() where challenge_id=$1", row["challenge_id"])
+        consumed = await c.fetchrow(
+            "update identity_webauthn_challenges set used_at=now() where challenge_id=$1 and used_at is null returning challenge_id",
+            row["challenge_id"],
+        )
+        check(consumed, 403)
         if row["bootstrap_id"]:
-            await c.execute("update identity_webauthn_bootstrap set used_at=now() where bootstrap_id=$1 and used_at is null", row["bootstrap_id"])
+            redeemed = await c.fetchrow(
+                "update identity_webauthn_bootstrap set used_at=now() where bootstrap_id=$1 and used_at is null and expires_at>now() returning bootstrap_id",
+                row["bootstrap_id"],
+            )
+            check(redeemed, 403)
         await c.execute(
             """insert into identity_webauthn_credentials
                (credential_id,uid,credential_public_key,sign_count,rp_id)
@@ -471,7 +485,7 @@ async def step_up_options(data: WebAuthnRequest, request: Request):
     origin, rp_id = _webauthn_config()
     from webauthn import generate_authentication_options
     from webauthn.helpers import options_to_json_dict
-    from webauthn.helpers.structs import PublicKeyCredentialDescriptor, UserVerificationRequirement
+    from webauthn.helpers.structs import PublicKeyCredentialDescriptor, PublicKeyCredentialType, UserVerificationRequirement
     creds = await db().fetch("""select credential_id from identity_webauthn_credentials
                                where uid=$1 and rp_id=$2 and revoked_at is null""", user["id"], rp_id)
     check(creds, 403)
@@ -479,14 +493,14 @@ async def step_up_options(data: WebAuthnRequest, request: Request):
     options = generate_authentication_options(
         rp_id=rp_id,
         challenge=challenge,
-        allow_credentials=[PublicKeyCredentialDescriptor(id=bytes(r["credential_id"]), type="public-key") for r in creds],
+        allow_credentials=[PublicKeyCredentialDescriptor(id=bytes(r["credential_id"]), type=PublicKeyCredentialType.PUBLIC_KEY) for r in creds],
         user_verification=UserVerificationRequirement.REQUIRED,
     )
     async with db().acquire() as c, c.transaction():
         await c.execute(
             """insert into identity_webauthn_challenges
-               (challenge_id,uid,purpose,operation,resource,params_sha256,challenge,rp_id,origin,expires_at)
-               values($1,$2,'step_up',$3,$4,$5,$6,$7,$8,now()+interval '2 minutes',$9)""",
+               (challenge_id,uid,purpose,operation,resource,params_sha256,challenge,rp_id,origin,session_id,expires_at)
+               values($1,$2,'step_up',$3,$4,$5,$6,$7,$8,$9,now()+interval '2 minutes')""",
             cid, user["id"], data.operation, data.resource, data.params_sha256, challenge, rp_id, origin, user["sid"],
         )
     return {"challenge_id": str(cid), "options": options_to_json_dict(options)}

@@ -1,15 +1,26 @@
 import os, asyncio, asyncpg, pytest
+from urllib.parse import urlsplit
 from cryptography.fernet import Fernet
-from fastapi import HTTPException
+from fastapi import HTTPException, Request
 from accounts import backfill, redeem, issue, password_ok, bcrypt
 
-DSN = "postgresql://postgres@/identity_test?host=/var/run/postgresql"
+DEFAULT_DSN = "postgresql://postgres@/identity_test?host=/var/run/postgresql"
+DSN = os.environ.get("IDENTITY_DSN", DEFAULT_DSN)
 
 
 def guard():
+    assert os.environ.get("BILLING_TEST") == "yes"
+    if DSN == DEFAULT_DSN:
+        return
+    # Disposable CI/acceptance PostgreSQL may be exposed only on loopback.
+    # Never allow this fixture to target a remote or non-test database.
+    parsed = urlsplit(DSN)
     assert (
-        os.environ.get("BILLING_TEST") == "yes"
-        and os.environ.get("IDENTITY_DSN") == DSN
+        parsed.scheme == "postgresql"
+        and parsed.username == "postgres"
+        and parsed.hostname == "127.0.0.1"
+        and parsed.port is not None
+        and parsed.path == "/identity_test"
     )
 
 
@@ -348,3 +359,103 @@ async def test_mailbox_owner_sets_credentials(pool, monkeypatch):
             for pw, status in [(initial, 401), (final, 200)]:
                 r = await h.post(b + "/login", json=dict(login=label, password=pw))
                 assert r.status_code == status
+
+
+@pytest.mark.asyncio
+async def test_step_up_challenge_is_bound_to_session_on_postgres(pool, monkeypatch):
+    import identity_api as api
+    import secrets
+    from uuid import uuid4
+
+    monkeypatch.setenv("WEBAUTHN_ORIGIN", "https://identity.test")
+    uid = await pool.fetchval(
+        """insert into users(username,email,username_norm,email_norm,registered_at,email_verified_at,status)
+           values('operator','operator@example.org','operator','operator@example.org',now(),now(),'ACTIVE') returning id"""
+    )
+    sid = uuid4()
+    credential_id = secrets.token_bytes(32)
+    await pool.execute(
+        "insert into sessions(sid,uid,client,expires,revoked) values($1,$2,'control-center',now()+interval '1 hour',false)",
+        sid, uid,
+    )
+    await pool.execute(
+        "insert into identity_webauthn_credentials(credential_id,uid,credential_public_key,sign_count,rp_id) values($1,$2,$3,0,'identity.test')",
+        credential_id, uid, b"synthetic-public-key",
+    )
+    api.app.state.db = pool
+
+    async def actor(_request):
+        return {"sid": sid, "id": uid, "username": "operator", "email": "operator@example.org"}
+
+    monkeypatch.setattr(api, "_operator_session", actor)
+    data = api.WebAuthnRequest(operation="refund.create", resource="payment-1", params_sha256="a" * 64)
+    result = await api.step_up_options(data, Request({"type": "http"}))
+    row = await pool.fetchrow("select session_id,operation,resource,params_sha256 from identity_webauthn_challenges where challenge_id=$1", result["challenge_id"])
+    assert row["session_id"] == sid
+    assert row["operation"] == "refund.create"
+    assert row["resource"] == "payment-1"
+    assert row["params_sha256"] == "a" * 64
+
+
+@pytest.mark.asyncio
+async def test_bootstrap_is_one_ceremony_and_atomic_under_replay(pool, monkeypatch):
+    import identity_api as api
+    import webauthn
+    from uuid import UUID
+
+    token = "one-time-bootstrap"
+    monkeypatch.setenv("WEBAUTHN_BOOTSTRAP_TOKEN", token)
+    monkeypatch.setenv("WEBAUTHN_BOOTSTRAP_UID", "7")
+    monkeypatch.setenv("WEBAUTHN_ORIGIN", "https://identity.test")
+    await pool.execute(
+        """insert into users(id,username,email,username_norm,email_norm,registered_at,email_verified_at,status)
+           values(7,'owner','owner@example.org','owner','owner@example.org',now(),now(),'ACTIVE')"""
+    )
+    api.app.state.db = pool
+    request = Request({"type": "http", "headers": [(b"x-identity-bootstrap", token.encode())]})
+
+    options = await api.webauthn_bootstrap_options(request)
+    assert options["challenge_id"]
+    with pytest.raises(HTTPException) as duplicate:
+        await api.webauthn_bootstrap_options(request)
+    assert duplicate.value.status_code == 409
+
+    class Verified:
+        credential_id = b"bootstrap-credential"
+        credential_public_key = b"bootstrap-public-key"
+        sign_count = 0
+
+    monkeypatch.setattr(webauthn, "verify_registration_response", lambda **kwargs: Verified())
+    credential = api.WebAuthnCredential(challenge_id=UUID(options["challenge_id"]), credential={"id": "synthetic"})
+    results = await asyncio.gather(
+        api.webauthn_register_verify(credential, request),
+        api.webauthn_register_verify(credential, request),
+        return_exceptions=True,
+    )
+    assert sum(result == {"registered": True} for result in results) == 1
+    assert sum(isinstance(result, HTTPException) and result.status_code == 403 for result in results) == 1
+    assert await pool.fetchval("select count(*) from identity_webauthn_credentials where uid=7") == 1
+    assert await pool.fetchval("select count(*) from identity_webauthn_bootstrap where uid=7 and used_at is not null") == 1
+
+
+@pytest.mark.asyncio
+async def test_expired_bootstrap_is_rejected_at_registration(pool, monkeypatch):
+    import identity_api as api
+    from uuid import UUID
+
+    token = "expired-bootstrap"
+    monkeypatch.setenv("WEBAUTHN_BOOTSTRAP_TOKEN", token)
+    monkeypatch.setenv("WEBAUTHN_BOOTSTRAP_UID", "7")
+    monkeypatch.setenv("WEBAUTHN_ORIGIN", "https://identity.test")
+    await pool.execute(
+        """insert into users(id,username,email,username_norm,email_norm,registered_at,email_verified_at,status)
+           values(7,'owner','owner@example.org','owner','owner@example.org',now(),now(),'ACTIVE')"""
+    )
+    api.app.state.db = pool
+    request = Request({"type": "http", "headers": [(b"x-identity-bootstrap", token.encode())]})
+    options = await api.webauthn_bootstrap_options(request)
+    await pool.execute("update identity_webauthn_bootstrap set expires_at=now()-interval '1 second' where uid=7")
+    credential = api.WebAuthnCredential(challenge_id=UUID(options["challenge_id"]), credential={"id": "synthetic"})
+    with pytest.raises(HTTPException) as expired:
+        await api.webauthn_register_verify(credential, request)
+    assert expired.value.status_code == 403
