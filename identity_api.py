@@ -594,6 +594,14 @@ async def admin_role_revoke(uid: int, role: str, authorization: str = Header(def
         check(row, 404)
         # Existing administrative sessions must not retain a revoked role.
         await c.execute("update sessions set revoked=true where uid=$1", uid)
+        # A Control Center service token may still be open in a browser.  Its
+        # already-issued financial grants must be revoked in the same
+        # transaction, so the role change takes effect immediately rather than
+        # at the next login or grant expiry.
+        await c.execute(
+            "update admin_grants set revoked_at=coalesce(revoked_at,now()) where operator_id=$1 and revoked_at is null",
+            uid,
+        )
         await c.execute(
             "insert into admin_audit(actor,action,subject_id,outcome,details) values($1,'role.revoke',$2,'ALLOWED',$3)",
             actor["service_principal"], uid, json.dumps({"service_client_id": actor["service_client_id"], "role": role}),
