@@ -298,6 +298,49 @@ async def _operator_session(request: Request):
     return row
 
 
+def _preferred_admin_role(roles):
+    """Select the role that must remain valid for this ceremony.
+
+    Owner is preferred when both roles are present so a confirmation cannot
+    survive revocation of the role under which it was issued merely because a
+    different administrative role remains active.
+    """
+    names = {r["role"] if isinstance(r, dict) else r[0] for r in roles}
+    if "Owner" in names:
+        return "Owner"
+    if "Finance" in names:
+        return "Finance"
+    return None
+
+
+async def _live_admin_authority(c, session_id, operator_id, required_role=None):
+    """Lock and validate all authority used by a step-up confirmation.
+
+    The lock order (role, session, credential) matches role revocation's
+    transaction order.  A concurrent logout, passkey revoke, or role revoke
+    therefore either commits first and is observed here, or waits until this
+    transaction commits and then invalidates the resulting grant.
+    """
+    roles = await c.fetch(
+        """select role from identity_user_roles
+           where uid=$1 and revoked_at is null and role in ('Owner','Finance')
+           for update""",
+        operator_id,
+    )
+    names = {r["role"] for r in roles}
+    required_role = required_role or _preferred_admin_role(roles)
+    check(required_role in names, 403)
+    session = await c.fetchrow(
+        """select s.sid from sessions s join users u on u.id=s.uid
+           where s.sid=$1 and s.uid=$2 and not s.revoked and s.expires>now()
+             and u.status='ACTIVE' for update""",
+        session_id,
+        operator_id,
+    )
+    check(session, 403)
+    return required_role
+
+
 def _bootstrap_secret(request: Request):
     """Read the out-of-band bootstrap secret without accepting a normal session."""
     configured = os.getenv("WEBAUTHN_BOOTSTRAP_TOKEN")
@@ -327,6 +370,18 @@ async def _consume_step_up(c, confirmation_id, operator_id, operation, resource,
         and row["expires_at"] > datetime.now(timezone.utc),
         403,
     )
+    # A confirmation is unusable without every durable binding introduced by
+    # the step-up ceremony.  This also rejects historical unbound rows.
+    check(row["session_id"] and row["required_role"], 403)
+    await _live_admin_authority(c, row["session_id"], operator_id, row["required_role"])
+    credential = await c.fetchrow(
+        """select credential_id from identity_webauthn_credentials
+           where credential_id=$1 and uid=$2 and revoked_at is null
+           for update""",
+        row["credential_id"],
+        operator_id,
+    )
+    check(credential, 403)
     await c.execute(
         "update identity_step_up_confirmations set consumed_at=now() where confirmation_id=$1",
         confirmation_id,
@@ -486,6 +541,13 @@ async def step_up_options(data: WebAuthnRequest, request: Request):
     from webauthn import generate_authentication_options
     from webauthn.helpers import options_to_json_dict
     from webauthn.helpers.structs import PublicKeyCredentialDescriptor, PublicKeyCredentialType, UserVerificationRequirement
+    roles = await db().fetch(
+        """select role from identity_user_roles
+           where uid=$1 and revoked_at is null and role in ('Owner','Finance')""",
+        user["id"],
+    )
+    required_role = _preferred_admin_role(roles)
+    check(required_role, 403)
     creds = await db().fetch("""select credential_id from identity_webauthn_credentials
                                where uid=$1 and rp_id=$2 and revoked_at is null""", user["id"], rp_id)
     check(creds, 403)
@@ -499,9 +561,9 @@ async def step_up_options(data: WebAuthnRequest, request: Request):
     async with db().acquire() as c, c.transaction():
         await c.execute(
             """insert into identity_webauthn_challenges
-               (challenge_id,uid,purpose,operation,resource,params_sha256,challenge,rp_id,origin,session_id,expires_at)
-               values($1,$2,'step_up',$3,$4,$5,$6,$7,$8,$9,now()+interval '2 minutes')""",
-            cid, user["id"], data.operation, data.resource, data.params_sha256, challenge, rp_id, origin, user["sid"],
+               (challenge_id,uid,purpose,operation,resource,params_sha256,challenge,rp_id,origin,session_id,required_role,expires_at)
+               values($1,$2,'step_up',$3,$4,$5,$6,$7,$8,$9,$10,now()+interval '2 minutes')""",
+            cid, user["id"], data.operation, data.resource, data.params_sha256, challenge, rp_id, origin, user["sid"], required_role,
         )
     return {"challenge_id": str(cid), "options": options_to_json_dict(options)}
 
@@ -518,6 +580,7 @@ async def step_up_verify(data: WebAuthnCredential, request: Request):
                where challenge_id=$1 and uid=$2 and purpose='step_up' and session_id=$3 for update""", cid, user["id"], user["sid"],
         )
         check(row and row["used_at"] is None and row["expires_at"] > datetime.now(timezone.utc), 403)
+        await _live_admin_authority(c, user["sid"], user["id"], row["required_role"])
         cred = await c.fetchrow(
             """select * from identity_webauthn_credentials
                where credential_id=$1 and uid=$2 and rp_id=$3 and revoked_at is null for update""",
@@ -541,9 +604,9 @@ async def step_up_verify(data: WebAuthnCredential, request: Request):
         confirmation = uuid4()
         await c.execute(
             """insert into identity_step_up_confirmations
-               (confirmation_id,uid,operation,resource,params_sha256,credential_id,expires_at)
-               values($1,$2,$3,$4,$5,$6,now()+interval '2 minutes')""",
-            confirmation, user["id"], row["operation"], row["resource"], row["params_sha256"], cred["credential_id"],
+               (confirmation_id,uid,operation,resource,params_sha256,credential_id,session_id,required_role,expires_at)
+               values($1,$2,$3,$4,$5,$6,$7,$8,now()+interval '2 minutes')""",
+            confirmation, user["id"], row["operation"], row["resource"], row["params_sha256"], cred["credential_id"], user["sid"], row["required_role"],
         )
     return {"confirmation_id": str(confirmation), "expires_in": 120}
 

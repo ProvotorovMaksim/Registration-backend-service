@@ -378,6 +378,7 @@ async def test_step_up_challenge_is_bound_to_session_on_postgres(pool, monkeypat
         "insert into sessions(sid,uid,client,expires,revoked) values($1,$2,'control-center',now()+interval '1 hour',false)",
         sid, uid,
     )
+    await pool.execute("insert into identity_user_roles(uid,role) values($1,'Owner')", uid)
     await pool.execute(
         "insert into identity_webauthn_credentials(credential_id,uid,credential_public_key,sign_count,rp_id) values($1,$2,$3,0,'identity.test')",
         credential_id, uid, b"synthetic-public-key",
@@ -499,3 +500,123 @@ async def test_expired_bootstrap_is_rejected_at_registration(pool, monkeypatch):
     with pytest.raises(HTTPException) as expired:
         await api.webauthn_register_verify(credential, request)
     assert expired.value.status_code == 403
+
+
+async def _confirmation_fixture(pool, roles=("Owner",), required_role="Owner"):
+    """Create only durable authority rows; no WebAuthn or HTTP mock is used."""
+    import secrets
+    from uuid import uuid4
+    import identity_api as api
+
+    uid = await pool.fetchval(
+        """insert into users(username,email,username_norm,email_norm,registered_at,email_verified_at,status)
+           values($1::text,$2::text,$1::text,$2::text,now(),now(),'ACTIVE') returning id""",
+        "operator-" + secrets.token_hex(4),
+        secrets.token_hex(4) + "@example.org",
+    )
+    sid, credential_id, confirmation_id = uuid4(), secrets.token_bytes(32), uuid4()
+    await pool.execute(
+        "insert into sessions(sid,uid,client,cookie_hash,expires,revoked) values($1,$2,'control-center',$3,now()+interval '1 hour',false)",
+        sid, uid, api.digest(secrets.token_urlsafe(24)),
+    )
+    for role in roles:
+        await pool.execute("insert into identity_user_roles(uid,role) values($1,$2)", uid, role)
+    await pool.execute(
+        "insert into identity_webauthn_credentials(credential_id,uid,credential_public_key,sign_count,rp_id) values($1,$2,$3,0,'identity.test')",
+        credential_id, uid, b"synthetic-public-key",
+    )
+    await pool.execute(
+        """insert into identity_step_up_confirmations
+           (confirmation_id,uid,operation,resource,params_sha256,credential_id,session_id,required_role,expires_at)
+           values($1,$2,'refund.create',$3,$4,$5,$6,$7,now()+interval '2 minutes')""",
+        confirmation_id, uid, "payment-1", "a" * 64, credential_id, sid, required_role,
+    )
+    return uid, sid, credential_id, confirmation_id
+
+
+@pytest.mark.asyncio
+async def test_confirmation_after_logout_cannot_issue_grant(pool):
+    import identity_api as api
+
+    uid, sid, _, confirmation_id = await _confirmation_fixture(pool)
+    await pool.execute("update sessions set revoked=true where sid=$1", sid)
+    with pytest.raises(HTTPException) as denied:
+        async with pool.acquire() as c, c.transaction():
+            await api._consume_step_up(c, confirmation_id, uid, "refund.create", "payment-1", "a" * 64)
+    assert denied.value.status_code == 403
+
+
+@pytest.mark.asyncio
+async def test_confirmation_after_passkey_revoke_cannot_issue_grant(pool):
+    import identity_api as api
+
+    uid, _, credential_id, confirmation_id = await _confirmation_fixture(pool)
+    await pool.execute("update identity_webauthn_credentials set revoked_at=now() where credential_id=$1", credential_id)
+    with pytest.raises(HTTPException) as denied:
+        async with pool.acquire() as c, c.transaction():
+            await api._consume_step_up(c, confirmation_id, uid, "refund.create", "payment-1", "a" * 64)
+    assert denied.value.status_code == 403
+
+
+@pytest.mark.asyncio
+async def test_confirmation_binds_the_revoked_role_not_another_admin_role(pool):
+    import identity_api as api
+
+    uid, _, _, confirmation_id = await _confirmation_fixture(pool, roles=("Owner", "Finance"), required_role="Owner")
+    await pool.execute("update identity_user_roles set revoked_at=now() where uid=$1 and role='Owner'", uid)
+    assert await pool.fetchval(
+        "select count(*) from identity_user_roles where uid=$1 and role='Finance' and revoked_at is null", uid
+    ) == 1
+    with pytest.raises(HTTPException) as denied:
+        async with pool.acquire() as c, c.transaction():
+            await api._consume_step_up(c, confirmation_id, uid, "refund.create", "payment-1", "a" * 64)
+    assert denied.value.status_code == 403
+
+
+@pytest.mark.asyncio
+async def test_confirmation_and_role_revoke_are_serialized(pool):
+    import identity_api as api
+    from uuid import uuid4
+
+    uid, sid, _, confirmation_id = await _confirmation_fixture(pool)
+
+    async def issue():
+        async with pool.acquire() as c, c.transaction():
+            await api._consume_step_up(c, confirmation_id, uid, "refund.create", "payment-1", "a" * 64)
+            grant_id = uuid4()
+            await c.execute(
+                """insert into admin_grants
+                   (grant_id,operator_id,token_jti,capability,operation,resource,params_sha256,approval_ref,expires_at)
+                   values($1,$2,$3,'refunds:create','refund.create','payment-1',$4,$5,now()+interval '2 minutes')""",
+                grant_id, uid, str(uuid4()), "a" * 64, str(confirmation_id),
+            )
+            return grant_id
+
+    async def revoke():
+        async with pool.acquire() as c, c.transaction():
+            await c.execute("update identity_user_roles set revoked_at=now() where uid=$1 and role='Owner'", uid)
+            await c.execute("update sessions set revoked=true where sid=$1", sid)
+            await c.execute("update admin_grants set revoked_at=now() where operator_id=$1 and revoked_at is null", uid)
+
+    issued, revoked = await asyncio.gather(issue(), revoke(), return_exceptions=True)
+    if isinstance(issued, HTTPException):
+        assert issued.status_code == 403
+        assert await pool.fetchval("select count(*) from admin_grants where operator_id=$1", uid) == 0
+    else:
+        assert await pool.fetchval(
+            "select revoked_at is not null from admin_grants where grant_id=$1", issued
+        )
+
+
+@pytest.mark.asyncio
+async def test_live_session_role_and_passkey_can_consume_confirmation(pool):
+    import identity_api as api
+
+    uid, sid, credential_id, confirmation_id = await _confirmation_fixture(pool)
+    async with pool.acquire() as c, c.transaction():
+        row = await api._consume_step_up(c, confirmation_id, uid, "refund.create", "payment-1", "a" * 64)
+        assert row["session_id"] == sid
+        assert row["credential_id"] == credential_id
+    assert await pool.fetchval(
+        "select consumed_at is not null from identity_step_up_confirmations where confirmation_id=$1", confirmation_id
+    )
