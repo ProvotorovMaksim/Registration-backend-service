@@ -106,6 +106,34 @@ class Signing:
         """
         raise HTTPException(403, "operator confirmation required")
 
+    def sign_admin_confirmed(self, *, operator_id, client, aud, scope, ttl=120,
+                             grant_id, token_jti, confirmation_id):
+        """Mint an admin token only at the WebAuthn-confirmed grant boundary.
+
+        This method is deliberately separate from ``sign`` and ``sign_admin``.
+        Callers must first consume the durable, parameter-bound confirmation in
+        identity_api; a service principal alone cannot manufacture this token.
+        """
+        check(isinstance(operator_id, int) and operator_id > 0, 403)
+        check(
+            all(isinstance(value, str) and value for value in (grant_id, token_jti, confirmation_id)),
+            403,
+        )
+        return self._sign(
+            "admin",
+            operator_id,
+            client,
+            aud,
+            scope,
+            ttl,
+            grant_id=grant_id,
+            operator_id=str(operator_id),
+            approval_ref=confirmation_id,
+            amr=["webauthn"],
+            acr="urn:pac:admin:webauthn",
+            jti=token_jti,
+        )
+
     def read(self, t, aud, kind, scope):
         try:
             check(len(t) <= 8192, 401)

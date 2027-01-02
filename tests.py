@@ -57,6 +57,22 @@ def test_only_scoped_access(monkeypatch, tmp_path):
             "refunds:create",
             "ticket-test-1",
         )
+    issued = keys.sign_admin_confirmed(
+        operator_id=5,
+        client="control-center",
+        aud="billing",
+        scope=["refunds:create"],
+        grant_id="00000000-0000-0000-0000-000000000005",
+        token_jti="00000000-0000-0000-0000-000000000006",
+        confirmation_id="00000000-0000-0000-0000-000000000007",
+    )
+    claims = jwt.decode(
+        issued["access_token"], key.public_key(), algorithms=["RS256"],
+        audience="billing", issuer="https://identity.test",
+    )
+    assert claims["sub"] == "5" and claims["operator_id"] == "5"
+    assert claims["amr"] == ["webauthn"] and claims["approval_ref"].endswith("0007")
+    assert claims["jti"].endswith("0006")
     monkeypatch.setenv("ALGORITHM", "HS256")
     with pytest.raises(HTTPException):
         Signing()
