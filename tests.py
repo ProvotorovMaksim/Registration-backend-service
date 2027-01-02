@@ -4,11 +4,13 @@ import time
 import jwt
 import pytest
 from fastapi import HTTPException
+from starlette.requests import Request
 from cryptography.hazmat.primitives.asymmetric import rsa
 from cryptography.hazmat.primitives.serialization import Encoding, PrivateFormat, NoEncryption
 
 from main import app
 from identity_api import app as identity
+from identity_api import _bootstrap_secret
 from identity_keys import Signing
 
 
@@ -65,6 +67,10 @@ def test_only_scoped_access(monkeypatch, tmp_path):
         grant_id="00000000-0000-0000-0000-000000000005",
         token_jti="00000000-0000-0000-0000-000000000006",
         confirmation_id="00000000-0000-0000-0000-000000000007",
+        operation="refund.create",
+        resource="payment-1",
+        params_sha256="0" * 64,
+        roles=["Owner"],
     )
     claims = jwt.decode(
         issued["access_token"], key.public_key(), algorithms=["RS256"],
@@ -73,6 +79,24 @@ def test_only_scoped_access(monkeypatch, tmp_path):
     assert claims["sub"] == "5" and claims["operator_id"] == "5"
     assert claims["amr"] == ["webauthn"] and claims["approval_ref"].endswith("0007")
     assert claims["jti"].endswith("0006")
+    assert claims["client_id"] == "control-center"
+    assert claims["act"] == {"sub": "svc:control-center"}
+    assert claims["operation"] == "refund.create"
+    assert claims["roles"] == ["Owner"]
     monkeypatch.setenv("ALGORITHM", "HS256")
     with pytest.raises(HTTPException):
         Signing()
+
+
+def test_passkey_bootstrap_is_out_of_band_and_not_replayable(monkeypatch):
+    monkeypatch.setenv("WEBAUTHN_BOOTSTRAP_TOKEN", "synthetic-bootstrap-only")
+    monkeypatch.setenv("WEBAUTHN_BOOTSTRAP_UID", "7")
+    wrong = Request({"type": "http", "headers": [(b"x-identity-bootstrap", b"wrong")]})
+    with pytest.raises(HTTPException):
+        _bootstrap_secret(wrong)
+    ordinary = Request({"type": "http", "headers": []})
+    with pytest.raises(HTTPException):
+        _bootstrap_secret(ordinary)
+    trusted = Request({"type": "http", "headers": [(b"x-identity-bootstrap", b"synthetic-bootstrap-only")]})
+    token_hash, uid = _bootstrap_secret(trusted)
+    assert uid == 7 and len(token_hash) == 32

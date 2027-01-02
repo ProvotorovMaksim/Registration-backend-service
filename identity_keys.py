@@ -107,7 +107,8 @@ class Signing:
         raise HTTPException(403, "operator confirmation required")
 
     def sign_admin_confirmed(self, *, operator_id, client, aud, scope, ttl=120,
-                             grant_id, token_jti, confirmation_id):
+                             grant_id, token_jti, confirmation_id, operation,
+                             resource, params_sha256, roles):
         """Mint an admin token only at the WebAuthn-confirmed grant boundary.
 
         This method is deliberately separate from ``sign`` and ``sign_admin``.
@@ -115,10 +116,12 @@ class Signing:
         identity_api; a service principal alone cannot manufacture this token.
         """
         check(isinstance(operator_id, int) and operator_id > 0, 403)
-        check(
-            all(isinstance(value, str) and value for value in (grant_id, token_jti, confirmation_id)),
-            403,
-        )
+        check(all(isinstance(value, str) and value for value in
+                  (grant_id, token_jti, confirmation_id, operation, resource,
+                   params_sha256)), 403)
+        check(re.fullmatch(r"[0-9a-f]{64}", params_sha256) is not None, 403)
+        check(isinstance(roles, list) and roles and
+              all(role in {"Owner", "Finance", "Support", "Viewer"} for role in roles), 403)
         return self._sign(
             "admin",
             operator_id,
@@ -127,7 +130,12 @@ class Signing:
             scope,
             ttl,
             grant_id=grant_id,
+            operation=operation,
+            resource=resource,
+            params_sha256=params_sha256,
             operator_id=str(operator_id),
+            roles=sorted(set(roles)),
+            act={"sub": "svc:control-center"},
             approval_ref=confirmation_id,
             amr=["webauthn"],
             acr="urn:pac:admin:webauthn",

@@ -126,6 +126,10 @@ class WebAuthnCredential(Data):
     credential: dict
 
 
+class WebAuthnRegistration(Data):
+    confirmation_id: UUID | None = None
+
+
 @app.get("/.well-known/jwks.json")
 async def jwks():
     return keys().public()
@@ -283,7 +287,7 @@ async def _operator_session(request: Request):
     cookie = request.cookies.get("__Host-identity")
     check(cookie, 401)
     row = await db().fetchrow(
-        """select u.id,u.username,u.email
+        """select s.sid,u.id,u.username,u.email
            from sessions s join users u on u.id=s.uid
           where s.cookie_hash=$1 and not s.revoked and s.expires>now() and u.status='ACTIVE'
             and exists(select 1 from identity_user_roles r
@@ -292,6 +296,19 @@ async def _operator_session(request: Request):
     )
     check(row, 401)
     return row
+
+
+def _bootstrap_secret(request: Request):
+    """Read the out-of-band bootstrap secret without accepting a normal session."""
+    configured = os.getenv("WEBAUTHN_BOOTSTRAP_TOKEN")
+    presented = request.headers.get("x-identity-bootstrap", "")
+    check(configured and presented and secrets.compare_digest(presented, configured), 403)
+    try:
+        uid = int(os.environ["WEBAUTHN_BOOTSTRAP_UID"])
+    except (KeyError, ValueError):
+        raise HTTPException(503, "bootstrap is not configured") from None
+    check(uid > 0, 503)
+    return hashlib.sha256(presented.encode()).digest(), uid
 
 
 async def _consume_step_up(c, confirmation_id, operator_id, operation, resource, params_sha256):
@@ -317,8 +334,7 @@ async def _consume_step_up(c, confirmation_id, operator_id, operation, resource,
     return row
 
 
-@app.post(base + "/admin/webauthn/register/options")
-async def webauthn_register_options(request: Request):
+async def _registration_options(request: Request, user, session_id, bootstrap_id=None):
     user = await _operator_session(request)
     origin, rp_id = _webauthn_config()
     from webauthn import generate_registration_options
@@ -342,23 +358,88 @@ async def webauthn_register_options(request: Request):
     async with db().acquire() as c, c.transaction():
         await c.execute(
             """insert into identity_webauthn_challenges
-               (challenge_id,uid,purpose,operation,resource,params_sha256,challenge,rp_id,origin,expires_at)
-               values($1,$2,'registration','credential.register','',repeat('0',64),$3,$4,$5,now()+interval '5 minutes')""",
-            cid, user["id"], challenge, rp_id, origin,
+               (challenge_id,uid,purpose,operation,resource,params_sha256,challenge,rp_id,origin,expires_at,session_id,bootstrap_id)
+               values($1,$2,'registration','credential.register','',repeat('0',64),$3,$4,$5,now()+interval '5 minutes',$6,$7)""",
+            cid, user["id"], challenge, rp_id, origin, session_id, bootstrap_id,
         )
     return {"challenge_id": str(cid), "options": options_to_json_dict(options)}
 
 
+@app.post(base + "/admin/webauthn/bootstrap/options")
+async def webauthn_bootstrap_options(request: Request):
+    token_hash, uid = _bootstrap_secret(request)
+    origin, rp_id = _webauthn_config()
+    from webauthn import generate_registration_options
+    from webauthn.helpers import options_to_json_dict
+    from webauthn.helpers.structs import AuthenticatorSelectionCriteria, UserVerificationRequirement, ResidentKeyRequirement
+    async with db().acquire() as c, c.transaction():
+        user = await c.fetchrow("select id,username,email from users where id=$1 and status='ACTIVE' for update", uid)
+        check(user, 404)
+        # Bootstrap is only for an account with no credential history.  A
+        # revoked key requires the separately controlled recovery procedure;
+        # changing or replaying the bootstrap header cannot recreate access.
+        check(not await c.fetchval("select exists(select 1 from identity_webauthn_credentials where uid=$1)", uid), 409)
+        boot = await c.fetchrow(
+            """insert into identity_webauthn_bootstrap(bootstrap_id,uid,token_hash,expires_at)
+               values($1,$2,$3,now()+interval '10 minutes')
+               on conflict(token_hash) do update set token_hash=excluded.token_hash
+               returning bootstrap_id,used_at,expires_at""", uuid4(), uid, token_hash)
+        check(boot and boot["used_at"] is None and boot["expires_at"] > datetime.now(timezone.utc), 403)
+        challenge, cid = secrets.token_bytes(32), uuid4()
+        options = generate_registration_options(
+            rp_id=rp_id, rp_name="Personal AI Cloud Control Center",
+            user_id=str(uid).encode(), user_name=user["email"] or user["username"],
+            user_display_name=user["username"], challenge=challenge,
+            authenticator_selection=AuthenticatorSelectionCriteria(
+                resident_key=ResidentKeyRequirement.PREFERRED,
+                user_verification=UserVerificationRequirement.REQUIRED,
+            ),
+        )
+        await c.execute(
+            """insert into identity_webauthn_challenges
+               (challenge_id,uid,purpose,operation,resource,params_sha256,challenge,rp_id,origin,expires_at,bootstrap_id)
+               values($1,$2,'registration','credential.bootstrap','',repeat('0',64),$3,$4,$5,now()+interval '5 minutes',$6)""",
+            cid, uid, challenge, rp_id, origin, boot["bootstrap_id"],
+        )
+    return {"challenge_id": str(cid), "options": options_to_json_dict(options)}
+
+
+@app.post(base + "/admin/webauthn/register/options")
+async def webauthn_register_options(data: WebAuthnRegistration, request: Request):
+    user = await _operator_session(request)
+    creds = await db().fetchval(
+        "select count(*) from identity_webauthn_credentials where uid=$1 and revoked_at is null", user["id"]
+    )
+    # Ordinary sessions never bootstrap the first administrative credential.
+    check(creds, 403)
+    expected = hashlib.sha256(json.dumps({"uid": user["id"]}, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+    check(data.confirmation_id, 403)
+    async with db().acquire() as c, c.transaction():
+        await _consume_step_up(c, data.confirmation_id, user["id"], "credential.register", str(user["id"]), expected)
+    return await _registration_options(request, user, user["sid"])
+
+
 @app.post(base + "/admin/webauthn/register/verify")
 async def webauthn_register_verify(data: WebAuthnCredential, request: Request):
-    user = await _operator_session(request)
+    try:
+        user = await _operator_session(request)
+        session_id = user["sid"]
+        bootstrap_hash = None
+    except HTTPException:
+        bootstrap_hash, uid = _bootstrap_secret(request)
+        user = await db().fetchrow("select id,username,email from users where id=$1 and status='ACTIVE'", uid)
+        check(user, 404)
+        session_id = None
     origin, rp_id = _webauthn_config()
     from webauthn import verify_registration_response
     async with db().acquire() as c, c.transaction():
         row = await c.fetchrow(
             """select * from identity_webauthn_challenges
-               where challenge_id=$1 and uid=$2 and purpose='registration' for update""",
-        data.challenge_id, user["id"],
+               where challenge_id=$1 and uid=$2 and purpose='registration'
+                 and ((session_id=$3 and bootstrap_id is null) or
+                      (session_id is null and bootstrap_id in (select bootstrap_id from identity_webauthn_bootstrap where token_hash=$4)))
+                 for update""",
+        data.challenge_id, user["id"], session_id, bootstrap_hash,
         )
         check(row and row["used_at"] is None and row["expires_at"] > datetime.now(timezone.utc), 403)
         try:
@@ -373,6 +454,8 @@ async def webauthn_register_verify(data: WebAuthnCredential, request: Request):
         except Exception:
             raise HTTPException(400, "WebAuthn verification failed") from None
         await c.execute("update identity_webauthn_challenges set used_at=now() where challenge_id=$1", row["challenge_id"])
+        if row["bootstrap_id"]:
+            await c.execute("update identity_webauthn_bootstrap set used_at=now() where bootstrap_id=$1 and used_at is null", row["bootstrap_id"])
         await c.execute(
             """insert into identity_webauthn_credentials
                (credential_id,uid,credential_public_key,sign_count,rp_id)
@@ -403,8 +486,8 @@ async def step_up_options(data: WebAuthnRequest, request: Request):
         await c.execute(
             """insert into identity_webauthn_challenges
                (challenge_id,uid,purpose,operation,resource,params_sha256,challenge,rp_id,origin,expires_at)
-               values($1,$2,'step_up',$3,$4,$5,$6,$7,$8,now()+interval '2 minutes')""",
-            cid, user["id"], data.operation, data.resource, data.params_sha256, challenge, rp_id, origin,
+               values($1,$2,'step_up',$3,$4,$5,$6,$7,$8,now()+interval '2 minutes',$9)""",
+            cid, user["id"], data.operation, data.resource, data.params_sha256, challenge, rp_id, origin, user["sid"],
         )
     return {"challenge_id": str(cid), "options": options_to_json_dict(options)}
 
@@ -418,7 +501,7 @@ async def step_up_verify(data: WebAuthnCredential, request: Request):
         cid = data.challenge_id
         row = await c.fetchrow(
             """select * from identity_webauthn_challenges
-               where challenge_id=$1 and uid=$2 and purpose='step_up' for update""", cid, user["id"],
+               where challenge_id=$1 and uid=$2 and purpose='step_up' and session_id=$3 for update""", cid, user["id"], user["sid"],
         )
         check(row and row["used_at"] is None and row["expires_at"] > datetime.now(timezone.utc), 403)
         cred = await c.fetchrow(
@@ -486,14 +569,12 @@ async def admin_grant(data: AdminGrant, authorization: str = Header(default=""))
         await _consume_step_up(
             c, data.confirmation_id, data.operator_id, data.operation, data.resource, data.params_sha256
         )
-        check(
-            await c.fetchval(
-                """select exists(select 1 from users u join identity_user_roles r on r.uid=u.id
-                   where u.id=$1 and u.status='ACTIVE' and r.role in ('Owner','Finance') and r.revoked_at is null)""",
-                data.operator_id,
-            ),
-            403,
+        roles = await c.fetch(
+            """select r.role from users u join identity_user_roles r on r.uid=u.id
+               where u.id=$1 and u.status='ACTIVE' and r.role in ('Owner','Finance') and r.revoked_at is null""",
+            data.operator_id,
         )
+        check(roles, 403)
         grant_id, token_jti = uuid4(), str(uuid4())
         await c.execute(
             """insert into admin_grants
@@ -517,6 +598,10 @@ async def admin_grant(data: AdminGrant, authorization: str = Header(default=""))
             grant_id=str(grant_id),
             token_jti=token_jti,
             confirmation_id=str(data.confirmation_id),
+            operation=data.operation,
+            resource=data.resource,
+            params_sha256=data.params_sha256,
+            roles=[r["role"] for r in roles],
         )
     return {"grant_id": str(grant_id), "operator_id": data.operator_id, **issued}
 
