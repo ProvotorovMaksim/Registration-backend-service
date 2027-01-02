@@ -1,0 +1,46 @@
+name: Identity v4 tests
+
+on:
+  pull_request:
+  push:
+    branches: [feature/platform-v4]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: pip install -r requirements-v4.txt
+      - run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends postgresql postgresql-client
+          sudo service postgresql start
+          sudo -u postgres createdb identity_test || true
+          sudo cp -a "$GITHUB_WORKSPACE" /tmp/identity-ci
+          sudo chown -R postgres:postgres /tmp/identity-ci
+      - name: Start isolated Mailpit
+        run: |
+          mkdir -p "$RUNNER_TEMP/mailpit-tls"
+          openssl req -x509 -newkey rsa:2048 -nodes -days 1 \
+            -keyout "$RUNNER_TEMP/mailpit-tls/key" \
+            -out "$RUNNER_TEMP/mailpit-tls/cert" \
+            -subj '/CN=mailpit' -addext 'subjectAltName=DNS:mailpit'
+          sudo cp "$RUNNER_TEMP/mailpit-tls/cert" /mail-ca
+          sudo chmod 644 /mail-ca
+          echo '127.0.0.1 mailpit' | sudo tee -a /etc/hosts
+          docker run -d --name identity-mailpit --network host \
+            -v "$RUNNER_TEMP/mailpit-tls:/tls:ro" \
+            -e MP_SMTP_TLS_CERT=/tls/cert -e MP_SMTP_TLS_KEY=/tls/key \
+            -e MP_SMTP_REQUIRE_STARTTLS=true \
+            -e MP_UI_TLS_CERT=/tls/cert -e MP_UI_TLS_KEY=/tls/key \
+            axllent/mailpit:v1.27.8
+      - run: sudo -u postgres env PATH="$PATH" BILLING_TEST=yes IDENTITY_DSN='postgresql://postgres@/identity_test?host=/var/run/postgresql' bash -c 'cd /tmp/identity-ci && python -m alembic upgrade head'
+      - run: sudo -u postgres env PATH="$PATH" BILLING_TEST=yes IDENTITY_DSN='postgresql://postgres@/identity_test?host=/var/run/postgresql' bash -c 'cd /tmp/identity-ci && python -m pytest -q -p no:cacheprovider tests.py test_identity.py'

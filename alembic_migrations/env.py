@@ -4,7 +4,7 @@ from sqlalchemy import pool
 from sqlalchemy.engine import Connection
 from sqlalchemy.ext.asyncio import create_async_engine
 from alembic import context
-from settings import settings
+import os
 
 # 1. Импортируем нашу Base и модели, чтобы Alembic знал о таблице users
 from models import Base  
@@ -17,7 +17,7 @@ if config.config_file_name is not None:
 target_metadata = Base.metadata
 
 # Явно формируем URL из наших настроек
-db_url = f"{settings.DATABASE_DRIVER}://{settings.POSTGRES_USER}:{settings.POSTGRES_PASSWORD}@{settings.DATABASE_URL}/{settings.POSTGRES_DB}"
+db_url = os.environ["IDENTITY_DSN"].replace("postgresql://","postgresql+asyncpg://",1)
 
 def run_migrations_offline() -> None:
     context.configure(
